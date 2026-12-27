@@ -1,6 +1,6 @@
 Package: com.videoerase.local
 Name: VideoErase AI
-Version: 0.9.5
+Version: 0.9.6
 Architecture: iphoneos-arm64
 Description: Local video inpainting prototype
 Maintainer: Local
