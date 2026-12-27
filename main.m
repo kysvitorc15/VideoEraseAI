@@ -242,17 +242,36 @@ static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
  [m addAction:[UIAlertAction actionWithTitle:@"Arquivos" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ UIDocumentPickerViewController *p=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeMovie] asCopy:YES]; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }]];
  [m addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:m animated:YES completion:nil];
 }
-- (void)importError:(NSError *)e { dispatch_async(dispatch_get_main_queue(),^{self.importButton.enabled=YES; self.status.text=[NSString stringWithFormat:@"Falha ao importar: %@",e.localizedDescription?:@"arquivo indisponível"];}); }
+- (void)logImport:(NSString *)message {
+ NSString *line=[NSString stringWithFormat:@"%@ %@\n",[NSDate date],message];
+ NSLog(@"VideoEraseAI %@",line);
+ NSString *path=@"/var/mobile/Library/VideoEraseAI-import.log";
+ @synchronized(self){NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:path]; if(h){[h seekToEndOfFile];[h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];[h closeFile];}else{[line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];}}
+}
+- (void)importError:(NSError *)e { [self logImport:e.localizedDescription?:@"arquivo indisponível"]; dispatch_async(dispatch_get_main_queue(),^{self.importButton.enabled=YES;self.status.text=[NSString stringWithFormat:@"Falha ao importar: %@",e.localizedDescription?:@"arquivo indisponível"];}); }
 - (void)copyVideo:(NSURL *)src {
- if(!src){[self importError:nil];return;} BOOL scoped=[src startAccessingSecurityScopedResource]; NSError *e=nil;
- NSString *ext=src.pathExtension.length?src.pathExtension:@"mov"; NSURL *dst=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:ext]]];
- BOOL ok=[[NSFileManager defaultManager] createDirectoryAtPath:NSTemporaryDirectory() withIntermediateDirectories:YES attributes:nil error:&e] && [[NSFileManager defaultManager] copyItemAtURL:src toURL:dst error:&e]; if(scoped)[src stopAccessingSecurityScopedResource]; if(!ok){[self importError:e];return;}
- dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{NSError *err=nil; AVAssetImageGenerator *g=[[AVAssetImageGenerator alloc] initWithAsset:[AVURLAsset URLAssetWithURL:dst options:nil]]; g.appliesPreferredTrackTransform=YES; CGImageRef im=[g copyCGImageAtTime:kCMTimeZero actualTime:NULL error:&err]; UIImage *preview=im?[UIImage imageWithCGImage:im]:nil; if(im)CGImageRelease(im); if(!preview){[[NSFileManager defaultManager] removeItemAtURL:dst error:nil];[self importError:err];return;} dispatch_async(dispatch_get_main_queue(),^{if(self.url)[[NSFileManager defaultManager] removeItemAtURL:self.url error:nil];self.url=dst;self.detected=nil;self.preview.image=preview;self.box.frame=CGRectZero;self.mask=CGRectZero;self.run.enabled=NO;self.importButton.enabled=YES;self.status.text=@"Arraste sobre o texto ou logo.";});});
+ @try {
+ [self logImport:@"Cópia iniciada"]; if(!src){[self importError:nil];return;}
+ NSError *e=nil; NSString *ext=src.pathExtension.length?src.pathExtension:@"mov";
+ NSString *dir=@"/var/mobile/Library/VideoEraseAI/Imports";
+ NSFileManager *fm=[NSFileManager defaultManager];
+ if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e]){dir=NSTemporaryDirectory();if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&e]){[self importError:e];return;}}
+ NSURL *dst=[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:ext]]];
+ BOOL scoped=[src startAccessingSecurityScopedResource]; BOOL ok=[fm copyItemAtURL:src toURL:dst error:&e];if(scoped)[src stopAccessingSecurityScopedResource];if(!ok){[self importError:e];return;}
+ [self logImport:@"Cópia concluída"];
+ dispatch_async(dispatch_get_main_queue(),^{self.status.text=@"Vídeo copiado. Gerando prévia…";});
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{
+ @try { [self logImport:@"Iniciando AVFoundation"]; AVURLAsset *asset=[AVURLAsset URLAssetWithURL:dst options:nil]; AVAssetImageGenerator *g=[[AVAssetImageGenerator alloc] initWithAsset:asset];g.appliesPreferredTrackTransform=YES;g.maximumSize=CGSizeMake(640,640);NSError *err=nil;CGImageRef im=[g copyCGImageAtTime:kCMTimeZero actualTime:NULL error:&err];UIImage *preview=im?[UIImage imageWithCGImage:im]:nil;if(im)CGImageRelease(im);if(!preview){[self importError:err];return;}[self logImport:@"Prévia pronta"];dispatch_async(dispatch_get_main_queue(),^{self.url=dst;self.detected=nil;self.preview.image=preview;self.box.frame=CGRectZero;self.mask=CGRectZero;self.run.enabled=NO;self.importButton.enabled=YES;self.status.text=@"Arraste sobre o texto ou logo.";}); } @catch(NSException *ex){[self logImport:ex.reason];[self importError:[NSError errorWithDomain:@"VideoErase" code:2 userInfo:@{NSLocalizedDescriptionKey:ex.reason?:@"Erro na prévia"}]];}
+ }});
+ } @catch(NSException *ex){[self logImport:ex.reason];[self importError:[NSError errorWithDomain:@"VideoErase" code:1 userInfo:@{NSLocalizedDescriptionKey:ex.reason?:@"Erro na cópia"}]];}
 }
 - (void)picker:(PHPickerViewController *)p didFinishPicking:(NSArray<PHPickerResult *> *)results {
- [p dismissViewControllerAnimated:YES completion:nil]; NSItemProvider *provider=results.firstObject.itemProvider;if(!provider)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando vídeo…";NSString *type=nil;for(NSString *i in provider.registeredTypeIdentifiers){if([[UTType typeWithIdentifier:i] conformsToType:UTTypeMovie]){type=i;break;}}if(!type){[self importError:nil];return;}[provider loadFileRepresentationForTypeIdentifier:type completionHandler:^(NSURL *url,NSError *error){if(error||!url){[self importError:error];return;}[self copyVideo:url];}];
+ [self logImport:@"Galeria: seleção recebida"]; NSItemProvider *provider=results.firstObject.itemProvider;
+ [p dismissViewControllerAnimated:YES completion:^{if(!provider)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando vídeo…";NSString *type=@"public.movie";if(![provider hasItemConformingToTypeIdentifier:type]){[self importError:nil];return;}[provider loadFileRepresentationForTypeIdentifier:type completionHandler:^(NSURL *url,NSError *error){[self logImport:@"Galeria: retorno do provedor"];if(error||!url){[self importError:error];return;}[self copyVideo:url];}];}];
 }
-- (void)documentPicker:(UIDocumentPickerViewController *)p didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {if(!urls.count)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando arquivo…";dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[self copyVideo:urls.firstObject];});}
+- (void)documentPicker:(UIDocumentPickerViewController *)p didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+ [self logImport:@"Arquivos: seleção recebida"];if(!urls.count)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando arquivo…";[self copyVideo:urls.firstObject];
+}
 - (void)scanText {
  if(!self.preview.image.CGImage)return; self.scan.enabled=NO; self.run.enabled=NO; self.status.text=@"Detectando textos e contornos…";
  UIImage *image=self.preview.image; dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ NSArray *found=detectOverlays(image.CGImage); dispatch_async(dispatch_get_main_queue(),^{ self.scan.enabled=YES; if(self.preview.image!=image)return; self.detected=found; self.mask=CGRectZero; self.box.frame=CGRectZero; self.run.enabled=NO;
