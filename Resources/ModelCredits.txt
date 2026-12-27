@@ -1,0 +1,6 @@
+LaMa: advimman/lama (Apache-2.0); Core ML conversion: Daisuke Majima (john-rocky/mlboydaisuke).
+https://github.com/advimman/lama
+https://huggingface.co/massimoYao/supershot-lama-coreml
+Real-ESRGAN: xinntao/Real-ESRGAN (BSD-3-Clause); Core ML conversion: Daisuke Majima.
+https://github.com/xinntao/Real-ESRGAN
+https://huggingface.co/mlboydaisuke/coreml-zoo

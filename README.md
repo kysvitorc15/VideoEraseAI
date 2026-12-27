@@ -1,1 +1,30 @@
-# VideoEraseAI
+# VideoErase AI — protótipo 0.1
+Projeto Theos rootless para iOS 15+, destinado ao iPhone 12 / Dopamine. Não compilado nem testado em aparelho. Não é um tweak de injeção: é um aplicativo independente.
+
+Importação, seleção retangular fixa e pipeline AVFoundation/Core ML. O modelo NÃO está incluído. Sem ele o app informa a ausência e não altera o vídeo. Para habilitar inferência, incluir Resources/Inpaint.mlmodelc (modelo compilado Core ML com entradas de imagem BGRA 512x512 `image` e `mask`, saída de imagem `output`, máscara branca na área a reconstruir). O modelo precisa ser validado quanto a contrato, qualidade e licença. Não basta renomear um modelo arbitrário. O protótipo processa quadros independentemente; pode haver cintilação, distorção ou perda de detalhe. Não inclui tracking, optical flow, detecção automática ou melhoria de resolução. A composição pode alterar FPS, codificação e metadados; áudio é mantido pelo exportador quando compatível.
+
+Build: instalar Theos e SDK iOS, executar `make package FINALPACKAGE=1`. Workflow GitHub Actions incluído, ainda não executado. Instalar o deb resultante via Sileo/Filza após validação. Usar apenas em vídeos próprios ou autorizados.
+
+## v0.2 — LaMa
+O workflow baixa o ZIP de LaMa Core ML, verifica SHA-256 e compila com coremlcompiler no macOS antes de empacotar. O código usa imagem BGRA e máscara monocromática 800×800. Fonte: https://huggingface.co/massimoYao/supershot-lama-coreml (conversão john-rocky; LaMa advimman, Apache-2.0). Modelo não incluído neste ZIP de código. Execute `bash scripts/fetch-model.sh` no macOS ou use o workflow. Ainda não testado; máscara fixa e inferência independente por quadro, podendo causar cintilação. Use em vídeos próprios ou autorizados.
+
+## v0.3 — suavização temporal experimental
+Adiciona mistura adaptativa da região reconstruída com o quadro anterior, apenas em cenas quase estáticas. Usa assinatura RGB de 64×64 fora da máscara, reduz a mistura quando detecta mudanças e reinicia a continuidade em timestamps fora de ordem ou intervalos superiores a 120 ms. O cache guarda apenas um recorte materializado. Não aplica desfoque espacial nem altera intencionalmente a região externa. Não implementa fluxo óptico, rastreamento ou compensação de movimento; movimento localizado oculto pela máscara pode causar fantasmas. AVFoundation pode solicitar quadros fora de ordem, reduzindo a eficácia. Modelo ainda não incluído; build e execução em iOS não validados. Testar cenas estáticas, cortes, movimento e exportação com áudio antes de distribuir.
+
+## v0.4 — fluxo óptico experimental
+Usa VNGenerateOpticalFlowRequest (Vision) em quadros de 256×256, estima a translação dominante por mediana de vetores fora da máscara e desloca o recorte anterior antes da mistura. Rejeita vetores inconsistentes, deslocamentos grandes e mudanças de cena; mistura apenas na interseção dos recortes. Não é deformação densa por pixel nem rastreamento da logo. A convenção de direção/eixo dos vetores precisa ser validada no dispositivo com um vídeo de translação conhecida. Testar cortes, panorâmicas, objetos independentes, quadros fora de ordem e desempenho. Modelo, compilação e testes continuam pendentes. O fluxo pode aumentar o tempo de processamento.
+
+## 0.5 — Rastreamento experimental
+Selecione o elemento no primeiro quadro e ligue “Acompanhar elemento em movimento”. Vision VNTrackObjectRequest acompanha a caixa no vídeo original. Para logos fixas, deixe desligado. Se a confiança cair ou os quadros chegarem fora de ordem, a exportação falha explicitamente; não há redetecção automática. AVVideoComposition não garante ordem de entrega, portanto o modo móvel pode exigir futura migração para AVAssetReader/Writer sequencial. A suavização anterior é conservadora e pode não atuar quando a caixa muda. Modelo e contrato Core ML ainda não verificados. Não compilado nem testado em iOS.
+
+## v0.6 — OCR experimental
+Detecta textos e logotipos com letras no quadro inicial, usando Vision em resolução original e quatro recortes sobrepostos para letras pequenas. Permite selecionar uma das primeiras 20 regiões detectadas e conferir a máscara antes da exportação. Logos puramente gráficas ainda exigem seleção manual. Não é um detector universal de marcas. Não compilado nem testado em iOS; pesos LaMa continuam pendentes.
+
+## v0.7 — propostas gráficas experimentais
+A busca combina OCR e VNDetectContoursRequest em cinco regiões, duas polaridades e contraste aumentado. Pode sugerir símbolos sem letras e bordas de marcas semitransparentes, mas não classifica logos e pode detectar objetos comuns. Analisa apenas o quadro inicial; seleção de uma região por exportação. Marcas de contraste muito baixo podem não aparecer. Não compilado nem testado em iOS; pesos LaMa continuam pendentes.
+
+## 0.8 — Super-resolution opcional
+Integração experimental com modelo Core ML image-to-image RGB/BGRA, entrada fixa até 1024 pixels por eixo e saída maior. O modelo é aplicado à reconstrução antes da composição da máscara; sem modelo compatível, mantém a reconstrução original. Não é um modelo treinado incluído. Configure as variáveis GitHub Actions SR_MODEL_URL e SR_MODEL_SHA256 com um ZIP de modelo compatível e seu hash verificado. LaMa continua obrigatório e seu download e compilação são exigidos pelo workflow existente. O download direto falhou por DNS neste ambiente; nenhum peso foi incluído ou validado. Não compilado em macOS nem testado no iPhone. Use em vídeos próprios ou autorizados.
+
+## 0.9 — primeira tentativa de build com os dois modelos
+O workflow baixa LaMa 800×800 (196237256 bytes no ZIP) e Real-ESRGAN x4 512→2048 (62076023 bytes no ZIP), verifica os SHA-256 publicados e compila ambos com Xcode. Só envia o .deb se ambos os diretórios de modelos estiverem no pacote. Os pesos não são versionados no Git. A nitidez extra é opcional e desligada por padrão para reduzir consumo de memória e tempo. O modelo é aplicado a um recorte contextual, sem aumentar as dimensões finais do vídeo. A detecção gráfica é heurística, a seleção automática é do primeiro quadro, e o rastreamento e a suavização ainda são experimentais. Use vídeos próprios ou autorizados. Testes reais em iOS 17.3/Dopamine são necessários.

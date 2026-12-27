@@ -1,0 +1,43 @@
+name: Build rootless deb
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        mac: [macos-15, macos-26, macos-15-intel]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and compile model weights
+        run: |
+          bash scripts/fetch-model.sh
+          bash scripts/fetch-sr.sh
+          mkdir -p Resources/licenses
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/advimman/lama/main/LICENSE -o Resources/licenses/LaMa-LICENSE
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/xinntao/Real-ESRGAN/master/LICENSE -o Resources/licenses/Real-ESRGAN-LICENSE
+      - name: Install Theos
+        run: |
+          brew install ldid make dpkg
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          ln -s "$sdk" "$HOME/theos/sdks/$(basename "$sdk")"
+      - name: Build package
+        run: |
+          export THEOS="$HOME/theos"
+          gmake package FINALPACKAGE=1
+          ls -lh packages/*.deb
+          dpkg-deb -I packages/*.deb
+          dpkg-deb -c packages/*.deb > package-contents.txt
+          grep -F 'Inpaint.mlmodelc/' package-contents.txt >/dev/null
+          grep -F 'SuperResolution.mlmodelc/' package-contents.txt >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoEraseAI-deb-${{ matrix.mac }}
+          path: packages/*.deb
+          if-no-files-found: error

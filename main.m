@@ -1,0 +1,259 @@
+#import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
+#import <CoreML/CoreML.h>
+#import <Photos/Photos.h>
+#import <Vision/Vision.h>
+#import <math.h>
+#import <stdlib.h>
+// Optional image-to-image neural SR; only reconstructed pixels are replaced.
+static CIImage *neuralSR(CIImage *image, MLModel *model, CIContext *ctx) {
+    if (!model) return image;
+    NSDictionary *inputs=model.modelDescription.inputDescriptionsByName;
+    NSDictionary *outputs=model.modelDescription.outputDescriptionsByName;
+    if(inputs.count!=1 || outputs.count!=1) return image;
+    NSString *ik=inputs.allKeys.firstObject, *ok=outputs.allKeys.firstObject;
+    MLFeatureDescription *inDesc=inputs[ik], *outDesc=outputs[ok];
+    if(inDesc.type!=MLFeatureTypeImage || outDesc.type!=MLFeatureTypeImage) return image;
+    MLImageConstraint *c=inDesc.imageConstraint;
+    NSInteger w=c.pixelsWide,h=c.pixelsHigh;
+    if(w<1 || h<1 || w>1024 || h>1024 || c.pixelFormatType!=kCVPixelFormatType_32BGRA) return image;
+    CGRect ex=image.extent;
+    CIImage *scaled=[[image imageByApplyingTransform:CGAffineTransformMakeTranslation(-ex.origin.x,-ex.origin.y)] imageByApplyingTransform:CGAffineTransformMakeScale(w/ex.size.width,h/ex.size.height)];
+    CVPixelBufferRef b=NULL;
+    if(CVPixelBufferCreate(NULL,w,h,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}},&b)!=kCVReturnSuccess) return image;
+    [ctx render:scaled toCVPixelBuffer:b];
+    NSError *e=nil;
+    MLDictionaryFeatureProvider *provider=[[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ik:[MLFeatureValue featureValueWithPixelBuffer:b]} error:&e];
+    id<MLFeatureProvider> result=provider?[model predictionFromFeatures:provider error:&e]:nil;
+    CVPixelBufferRef out=[[result featureValueForName:ok] imageBufferValue];
+    CIImage *answer=image;
+    if(out && CVPixelBufferGetWidth(out)>w && CVPixelBufferGetHeight(out)>h){
+        CIImage *sr=[CIImage imageWithCVPixelBuffer:out];
+        answer=[[sr imageByApplyingTransform:CGAffineTransformMakeScale(ex.size.width/sr.extent.size.width,ex.size.height/sr.extent.size.height)] imageByApplyingTransform:CGAffineTransformMakeTranslation(ex.origin.x,ex.origin.y)];
+    }
+    CVPixelBufferRelease(b);
+    return answer;
+}
+// Estimate dominant background translation from dense Vision optical flow.
+static int compareFloat(const void *a,const void *b){float x=*(const float *)a,y=*(const float *)b;return (x>y)-(x<y);}
+static BOOL backgroundMotion(CGImageRef previous, CGImageRef current, CGRect mask, CGPoint *motion){
+    if(!previous||!current)return NO;
+    // Flow from previous (source) to current (target).
+    VNGenerateOpticalFlowRequest *r=[[VNGenerateOpticalFlowRequest alloc] initWithTargetedCGImage:current options:@{}];
+    r.computationAccuracy=VNGenerateOpticalFlowRequestComputationAccuracyMedium;
+    r.outputPixelFormat=kCVPixelFormatType_TwoComponent32Float;
+    VNImageRequestHandler *h=[[VNImageRequestHandler alloc] initWithCGImage:previous options:@{}];
+    if(![h performRequests:@[r] error:nil])return NO;
+    VNPixelBufferObservation *o=(VNPixelBufferObservation *)r.results.firstObject;
+    CVPixelBufferRef b=o.pixelBuffer;
+    if(!b||CVPixelBufferGetPixelFormatType(b)!=kCVPixelFormatType_TwoComponent32Float)return NO;
+    if(CVPixelBufferLockBaseAddress(b,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess)return NO;
+    size_t w=CVPixelBufferGetWidth(b), ht=CVPixelBufferGetHeight(b), stride=CVPixelBufferGetBytesPerRow(b);
+    float xs[1024],ys[1024]; size_t n=0;
+    CGRect excluded=CGRectInset(mask,-0.04,-0.04);
+    for(size_t j=0;j<32;j++)for(size_t i=0;i<32;i++){
+        size_t x=(size_t)((i+0.5)*w/32),y=(size_t)((j+0.5)*ht/32);
+        if(CGRectContainsPoint(excluded,CGPointMake((x+0.5)/w,1-(y+0.5)/ht)))continue;
+        const float *v=(const float *)((const uint8_t *)CVPixelBufferGetBaseAddress(b)+y*stride)+2*x;
+        if(isfinite(v[0])&&isfinite(v[1])){xs[n]=v[0];ys[n]=v[1];n++;}
+    }
+    CVPixelBufferUnlockBaseAddress(b,kCVPixelBufferLock_ReadOnly);
+    if(n<64||!w||!ht)return NO;
+    qsort(xs,n,sizeof(float),compareFloat);qsort(ys,n,sizeof(float),compareFloat);
+    // Reject non-uniform motion and large jumps rather than create ghosts.
+    if(xs[3*n/4]-xs[n/4]>2.5||ys[3*n/4]-ys[n/4]>2.5)return NO;
+    *motion=CGPointMake(xs[n/2]/w,-ys[n/2]/ht);
+    return hypot(motion->x,motion->y)<0.045;
+}
+// Conservative temporal smoothing for a fixed mask. No camera stabilization.
+@interface TemporalFilter : NSObject
+@property(nonatomic,strong) CIImage *previousPatch;
+@property(nonatomic,strong) NSData *previousSignature;
+@property(nonatomic,strong) CIImage *previousFlowFrame;
+@property(nonatomic) CMTime previousTime;
+- (CIImage *)apply:(CIImage *)patch source:(CIImage *)source region:(CGRect)region time:(CMTime)time context:(CIContext *)ctx;
+@end
+@implementation TemporalFilter
+- (CIImage *)apply:(CIImage *)patch source:(CIImage *)source region:(CGRect)region time:(CMTime)time context:(CIContext *)ctx {
+    CGRect ex=source.extent;
+    // Exclude the fixed overlay from the motion/scene-change signature.
+    CIImage *cover=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:region];
+    CIImage *small=[[cover imageByCompositingOverImage:source] imageByApplyingTransform:CGAffineTransformMakeTranslation(-ex.origin.x,-ex.origin.y)];
+    small=[small imageByApplyingTransform:CGAffineTransformMakeScale(64.0/ex.size.width,64.0/ex.size.height)];
+    NSMutableData *signature=[NSMutableData dataWithLength:64*64*4];
+    CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+    [ctx render:small toBitmap:signature.mutableBytes rowBytes:64*4 bounds:CGRectMake(0,0,64,64) format:kCIFormatRGBA8 colorSpace:cs];
+    CGColorSpaceRelease(cs);
+    double dt=self.previousSignature?CMTimeGetSeconds(CMTimeSubtract(time,self.previousTime)):0;
+    CIImage *filtered=patch;
+    CIImage *flowInput=[[source imageByApplyingTransform:CGAffineTransformMakeTranslation(-ex.origin.x,-ex.origin.y)] imageByApplyingTransform:CGAffineTransformMakeScale(256.0/ex.size.width,256.0/ex.size.height)];
+    CGImageRef currentFlow=[ctx createCGImage:flowInput fromRect:CGRectMake(0,0,256,256)];
+    if(self.previousPatch && self.previousSignature && dt>0 && dt<=0.12 && CGRectEqualToRect(self.previousPatch.extent,patch.extent)) {
+        const uint8_t *a=signature.bytes,*b=self.previousSignature.bytes;
+        double sum=0; NSUInteger changed=0;
+        for(NSUInteger i=0;i<64*64*4;i+=4){
+            int d=MAX(abs((int)a[i]-(int)b[i]),MAX(abs((int)a[i+1]-(int)b[i+1]),abs((int)a[i+2]-(int)b[i+2])));
+            sum+=d; if(d>18)changed++;
+        }
+        double mean=sum/(64*64), fraction=(double)changed/(64*64);
+        // Reuse only in near-static scenes; disable on movement or cuts.
+        double weight=0.65*MAX(0.0,1.0-MAX(mean/5.0,fraction/0.025));
+        CIImage *prior=self.previousPatch;
+        if(mean<22 && fraction<0.55 && self.previousFlowFrame && currentFlow){
+            CGImageRef prev=[ctx createCGImage:self.previousFlowFrame fromRect:CGRectMake(0,0,256,256)];
+            CGPoint delta=CGPointZero;
+            CGRect norm=CGRectMake((region.origin.x-ex.origin.x)/ex.size.width,(region.origin.y-ex.origin.y)/ex.size.height,region.size.width/ex.size.width,region.size.height/ex.size.height);
+            BOOL ok=backgroundMotion(prev,currentFlow,norm,&delta);
+            if(prev)CGImageRelease(prev);
+            if(ok){
+                prior=[prior imageByApplyingTransform:CGAffineTransformMakeTranslation(delta.x*ex.size.width,delta.y*ex.size.height)];
+                weight=MAX(weight,0.35*MAX(0.0,1.0-mean/22.0));
+            }
+        }
+        CGRect overlap=CGRectIntersection(prior.extent,patch.extent);
+        if(weight>0.01&&!CGRectIsEmpty(overlap)){
+            CIImage *mixed=[[patch imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{kCIInputTargetImageKey:prior,kCIInputTimeKey:@(weight)}] imageByCroppingToRect:overlap];
+            filtered=[mixed imageByCompositingOverImage:patch];
+        }
+    }
+    // Materialize the patch so the previous-frame graph never grows unbounded.
+    CGRect bounds=CGRectIntegral(patch.extent);
+    CGImageRef snapshot=[ctx createCGImage:filtered fromRect:bounds];
+    self.previousPatch=nil; self.previousSignature=nil;
+    self.previousFlowFrame=currentFlow?[CIImage imageWithCGImage:currentFlow]:nil;
+    if(currentFlow)CGImageRelease(currentFlow);
+    if(snapshot){
+        CIImage *cached=[[CIImage imageWithCGImage:snapshot] imageByApplyingTransform:CGAffineTransformMakeTranslation(bounds.origin.x,bounds.origin.y)];
+        CGImageRelease(snapshot);
+        self.previousPatch=[cached imageByCroppingToRect:patch.extent];
+        self.previousSignature=signature; self.previousTime=time;
+        return self.previousPatch;
+    }
+    return filtered;
+}
+@end
+// Tracks the user-selected rectangle in the original (not reconstructed) frames.
+@interface OverlayTracker : NSObject
+@property(nonatomic,strong) VNSequenceRequestHandler *sequence;
+@property(nonatomic,strong) VNDetectedObjectObservation *observation;
+@property(nonatomic) CMTime lastTime;
+@property(nonatomic) CGRect lastRegion;
+- (BOOL)regionForImage:(CIImage *)source time:(CMTime)time initial:(CGRect)initial context:(CIContext *)ctx result:(CGRect *)result;
+@end
+@implementation OverlayTracker
+- (BOOL)regionForImage:(CIImage *)source time:(CMTime)time initial:(CGRect)initial context:(CIContext *)ctx result:(CGRect *)result {
+    if(self.observation && CMTimeCompare(time,self.lastTime)==0){*result=self.lastRegion;return YES;}
+    if(self.observation && CMTimeCompare(time,self.lastTime)<0)return NO;
+    CGRect ex=source.extent;
+    CGFloat scale=MIN(1.0,640.0/MAX(ex.size.width,ex.size.height));
+    CIImage *small=[[source imageByApplyingTransform:CGAffineTransformMakeTranslation(-ex.origin.x,-ex.origin.y)] imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
+    CGImageRef frame=[ctx createCGImage:small fromRect:small.extent];
+    if(!frame)return NO;
+    BOOL first=self.observation==nil;
+    if(first){self.sequence=[VNSequenceRequestHandler new];self.observation=[VNDetectedObjectObservation observationWithBoundingBox:initial];}
+    VNTrackObjectRequest *request=[[VNTrackObjectRequest alloc] initWithDetectedObjectObservation:self.observation];
+    request.trackingLevel=VNRequestTrackingLevelAccurate;
+    NSError *error=nil;
+    BOOL ok=[self.sequence performRequests:@[request] onCGImage:frame error:&error];
+    CGImageRelease(frame);
+    VNDetectedObjectObservation *next=(VNDetectedObjectObservation *)request.results.firstObject;
+    if(!ok||!next||next.confidence<0.5)return NO;
+    CGRect r=CGRectIntersection(next.boundingBox,CGRectMake(0,0,1,1));
+    if(CGRectIsNull(r)||CGRectIsEmpty(r)||r.size.width<initial.size.width*0.25||r.size.height<initial.size.height*0.25)return NO;
+    self.observation=next;self.lastTime=time;self.lastRegion=first?initial:r;
+    *result=self.lastRegion;return YES;
+}
+@end
+// OCR at native resolution and overlapping tiles for small lettering.
+static NSArray<NSValue *> *detectText(CGImageRef frame) {
+ NSMutableArray *boxes=[NSMutableArray array]; size_t w=CGImageGetWidth(frame), h=CGImageGetHeight(frame);
+ for(int pass=0;pass<5;pass++){
+  CGRect tile=pass==0?CGRectMake(0,0,w,h):CGRectMake((pass-1)%2*w*.4,(pass-1)/2*h*.4,w*.6,h*.6);
+  tile=CGRectIntegral(tile); CGImageRef crop=CGImageCreateWithImageInRect(frame,tile); if(!crop)continue;
+  VNRecognizeTextRequest *r=[VNRecognizeTextRequest new]; r.recognitionLevel=VNRequestTextRecognitionLevelAccurate; r.minimumTextHeight=.005; r.usesLanguageCorrection=NO;
+  VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:crop options:@{}];
+  if([handler performRequests:@[r] error:nil]) for(VNRecognizedTextObservation *o in r.results){
+   if(o.confidence<.35)continue; CGRect b=o.boundingBox;
+   b=CGRectMake((tile.origin.x+b.origin.x*tile.size.width)/w,1-(tile.origin.y+(1-CGRectGetMaxY(b))*tile.size.height)/h,b.size.width*tile.size.width/w,b.size.height*tile.size.height/h);
+   b=CGRectIntersection(CGRectInset(b,-MAX(2.0/w,b.size.width*.04),-MAX(2.0/h,b.size.height*.15)),CGRectMake(0,0,1,1));
+   BOOL duplicate=NO; for(NSValue *v in boxes){CGRect a=v.CGRectValue, i=CGRectIntersection(a,b); if(!CGRectIsNull(i)&&i.size.width*i.size.height> .65*MIN(a.size.width*a.size.height,b.size.width*b.size.height)){duplicate=YES;break;}}
+   if(!duplicate&&!CGRectIsEmpty(b))[boxes addObject:[NSValue valueWithCGRect:b]];
+  } CGImageRelease(crop);
+ } return boxes;
+}
+// Graphic overlay candidates: multiscale contours in both contrast polarities.
+// This is a proposal generator, not a trained logo classifier.
+static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
+ NSMutableArray<NSValue *> *boxes=[detectText(frame) mutableCopy];
+ size_t w=CGImageGetWidth(frame), h=CGImageGetHeight(frame);
+ for(int pass=0;pass<5;pass++){
+  CGRect tile=CGRectIntegral(pass==0?CGRectMake(0,0,w,h):CGRectMake((pass-1)%2*w*.4,(pass-1)/2*h*.4,w*.6,h*.6));
+  CGImageRef crop=CGImageCreateWithImageInRect(frame,tile); if(!crop)continue;
+  for(int polarity=0;polarity<2;polarity++){
+   VNDetectContoursRequest *r=[VNDetectContoursRequest new];
+   r.maximumImageDimension=1024; r.contrastAdjustment=2.0; r.detectsDarkOnLight=polarity==0;
+   VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:crop options:@{}];
+   if(![handler performRequests:@[r] error:nil])continue;
+   VNContoursObservation *obs=(VNContoursObservation *)r.results.firstObject;
+   for(VNContour *c in obs.topLevelContours){
+    CGRect b=CGPathGetBoundingBox(c.normalizedPath);
+    b=CGRectMake((tile.origin.x+b.origin.x*tile.size.width)/w,1-(tile.origin.y+(1-CGRectGetMaxY(b))*tile.size.height)/h,b.size.width*tile.size.width/w,b.size.height*tile.size.height/h);
+    CGFloat area=b.size.width*b.size.height;
+    if(area<.00004||area>.45||b.size.width*w<6||b.size.height*h<6||c.pointCount<8)continue;
+    b=CGRectIntersection(CGRectInset(b,-MAX(3.0/w,b.size.width*.06),-MAX(3.0/h,b.size.height*.06)),CGRectMake(0,0,1,1));
+    BOOL duplicate=NO; for(NSValue *v in boxes){CGRect a=v.CGRectValue,i=CGRectIntersection(a,b); if(!CGRectIsNull(i)&&i.size.width*i.size.height>.65*MIN(a.size.width*a.size.height,b.size.width*b.size.height)){duplicate=YES;break;}}
+    if(!duplicate&&!CGRectIsEmpty(b)&&boxes.count<80)[boxes addObject:[NSValue valueWithCGRect:b]];
+   }
+  } CGImageRelease(crop);
+ } return boxes;
+}
+@interface Editor : UIViewController <UIImagePickerControllerDelegate,UINavigationControllerDelegate>
+@property(nonatomic,strong) NSURL *url;
+@property(nonatomic,strong) UIImageView *preview;
+@property(nonatomic,strong) UIView *box;
+@property(nonatomic,strong) UILabel *status;
+@property CGPoint start;
+@property CGRect mask;
+@property(nonatomic,strong) UIButton *run;
+@property(nonatomic,strong) UISwitch *tracking;
+@property(nonatomic,strong) UISwitch *enhancement;
+@property(nonatomic,strong) UIButton *importButton;
+@property(nonatomic) BOOL exporting;
+@property(nonatomic,strong) NSArray<NSValue *> *detected;
+@property(nonatomic,strong) UIButton *scan;
+@end
+@implementation Editor
+- (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor=UIColor.systemBackgroundColor;
+ UIStackView *s=[[UIStackView alloc] init]; s.axis=UILayoutConstraintAxisVertical; s.spacing=14; s.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:s]; UILayoutGuide *g=self.view.safeAreaLayoutGuide; [NSLayoutConstraint activateConstraints:@[[s.topAnchor constraintEqualToAnchor:g.topAnchor constant:16],[s.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],[s.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],[s.bottomAnchor constraintLessThanOrEqualToAnchor:g.bottomAnchor]]];
+ UILabel *title=[UILabel new]; title.text=@"VideoErase AI"; title.font=[UIFont boldSystemFontOfSize:30]; [s addArrangedSubview:title];
+ UIButton *pick=[UIButton buttonWithType:UIButtonTypeSystem]; self.importButton=pick; [pick setTitle:@"Importar vídeo" forState:0]; [pick addTarget:self action:@selector(pick) forControlEvents:UIControlEventTouchUpInside]; [s addArrangedSubview:pick];
+ self.preview=[UIImageView new]; self.preview.contentMode=UIViewContentModeScaleAspectFit; self.preview.backgroundColor=UIColor.blackColor; self.preview.userInteractionEnabled=YES; [s addArrangedSubview:self.preview]; [self.preview.heightAnchor constraintEqualToConstant:280].active=YES;
+ self.box=[UIView new]; self.box.backgroundColor=[UIColor.systemRedColor colorWithAlphaComponent:.25]; self.box.layer.borderColor=UIColor.systemRedColor.CGColor; self.box.layer.borderWidth=2; self.box.userInteractionEnabled=NO; [self.preview addSubview:self.box]; [self.preview addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)]];
+ UILabel *trackLabel=[UILabel new]; trackLabel.text=@"Acompanhar elemento em movimento"; trackLabel.font=[UIFont systemFontOfSize:14]; self.tracking=[UISwitch new]; UIStackView *trackRow=[[UIStackView alloc] initWithArrangedSubviews:@[trackLabel,self.tracking]]; trackRow.axis=UILayoutConstraintAxisHorizontal; trackRow.alignment=UIStackViewAlignmentCenter; [s addArrangedSubview:trackRow];
+ UILabel *srLabel=[UILabel new]; srLabel.text=@"Nitidez extra (IA, mais lento)"; srLabel.font=[UIFont systemFontOfSize:14]; self.enhancement=[UISwitch new]; UIStackView *srRow=[[UIStackView alloc] initWithArrangedSubviews:@[srLabel,self.enhancement]]; srRow.axis=UILayoutConstraintAxisHorizontal; srRow.alignment=UIStackViewAlignmentCenter; [s addArrangedSubview:srRow];
+ self.scan=[UIButton buttonWithType:UIButtonTypeSystem]; [self.scan setTitle:@"Detectar textos e possíveis logos" forState:0]; [self.scan addTarget:self action:@selector(scanText) forControlEvents:UIControlEventTouchUpInside]; [s addArrangedSubview:self.scan];
+ self.run=[UIButton buttonWithType:UIButtonTypeSystem]; [self.run setTitle:@"Reconstruir e exportar" forState:0]; [self.run addTarget:self action:@selector(process) forControlEvents:UIControlEventTouchUpInside]; self.run.enabled=NO; [s addArrangedSubview:self.run]; self.status=[UILabel new]; self.status.numberOfLines=0; self.status.text=@"Importe um vídeo e marque a área fixa a remover."; [s addArrangedSubview:self.status]; }
+- (void)pick { UIImagePickerController *p=[UIImagePickerController new]; p.sourceType=UIImagePickerControllerSourceTypePhotoLibrary; p.mediaTypes=@[@"public.movie"]; p.videoExportPreset=AVAssetExportPresetPassthrough; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)p { [p dismissViewControllerAnimated:YES completion:nil]; }
+- (void)imagePickerController:(UIImagePickerController *)p didFinishPickingMediaWithInfo:(NSDictionary *)info { NSURL *src=info[UIImagePickerControllerMediaURL]; NSURL *dst=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:src.pathExtension]]]; NSError *e=nil; if(!src || ![[NSFileManager defaultManager] copyItemAtURL:src toURL:dst error:&e]) { self.status.text=@"Falha ao importar."; [p dismissViewControllerAnimated:YES completion:nil]; return; } self.detected=nil; self.url=dst; AVAssetImageGenerator *gen=[[AVAssetImageGenerator alloc] initWithAsset:[AVURLAsset URLAssetWithURL:dst options:nil]]; gen.appliesPreferredTrackTransform=YES; CGImageRef im=[gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:&e]; self.preview.image=im?[UIImage imageWithCGImage:im]:nil; if(im) CGImageRelease(im); self.box.frame=CGRectZero; self.mask=CGRectZero; self.run.enabled=NO; self.status.text=@"Arraste sobre o texto ou logo."; [p dismissViewControllerAnimated:YES completion:nil]; }
+- (void)scanText {
+ if(!self.preview.image.CGImage)return; self.scan.enabled=NO; self.run.enabled=NO; self.status.text=@"Detectando textos e contornos…";
+ UIImage *image=self.preview.image; dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ NSArray *found=detectOverlays(image.CGImage); dispatch_async(dispatch_get_main_queue(),^{ self.scan.enabled=YES; if(self.preview.image!=image)return; self.detected=found; self.mask=CGRectZero; self.box.frame=CGRectZero; self.run.enabled=NO;
+ if(!found.count){self.status.text=@"Nenhuma região detectada. Marque a logo manualmente.";return;}
+ UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Possíveis textos e logos" message:@"Escolha uma região. Contornos podem ser objetos comuns; confirme a seleção em vermelho." preferredStyle:UIAlertControllerStyleAlert];
+ for(NSUInteger j=0;j<MIN(found.count,80);j++){ CGRect b=[found[j] CGRectValue]; [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Região %lu (%.0f%%, %.0f%%)",(unsigned long)j+1,b.origin.x*100,(1-CGRectGetMaxY(b))*100] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ self.mask=b; CGRect fit=AVMakeRectWithAspectRatioInsideRect(self.preview.image.size,self.preview.bounds); self.box.frame=CGRectMake(fit.origin.x+b.origin.x*fit.size.width,fit.origin.y+(1-CGRectGetMaxY(b))*fit.size.height,b.size.width*fit.size.width,b.size.height*fit.size.height); self.run.enabled=YES; self.status.text=@"Confira a seleção antes de exportar."; }]]; }
+ [a addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:a animated:YES completion:nil]; }); });
+}
+- (void)pan:(UIPanGestureRecognizer *)p { if(self.exporting||!self.preview.image)return; CGRect fit=AVMakeRectWithAspectRatioInsideRect(self.preview.image.size,self.preview.bounds); CGPoint q=[p locationInView:self.preview]; q.x=MAX(CGRectGetMinX(fit),MIN(CGRectGetMaxX(fit),q.x)); q.y=MAX(CGRectGetMinY(fit),MIN(CGRectGetMaxY(fit),q.y)); if(p.state==UIGestureRecognizerStateBegan)self.start=q; CGRect r=CGRectMake(MIN(q.x,self.start.x),MIN(q.y,self.start.y),fabs(q.x-self.start.x),fabs(q.y-self.start.y)); self.box.frame=r; self.mask=CGRectMake((r.origin.x-fit.origin.x)/fit.size.width,1-(CGRectGetMaxY(r)-fit.origin.y)/fit.size.height,r.size.width/fit.size.width,r.size.height/fit.size.height); self.run.enabled=r.size.width>3&&r.size.height>3; }
+- (void)process { if(self.exporting||!self.url||CGRectIsEmpty(self.mask))return; self.run.enabled=NO; self.status.text=@"Carregando modelo local…"; NSURL *modelURL=[[NSBundle mainBundle] URLForResource:@"Inpaint" withExtension:@"mlmodelc"]; NSError *err=nil; MLModel *model=modelURL?[MLModel modelWithContentsOfURL:modelURL error:&err]:nil; if(!model){self.status.text=@"Modelo Core ML Inpaint.mlmodelc ausente. Instale um modelo compatível; nenhum borrão será aplicado."; self.run.enabled=YES; return;} NSURL *srURL=[[NSBundle mainBundle] URLForResource:@"SuperResolution" withExtension:@"mlmodelc"]; MLModel *srModel=(self.enhancement.isOn&&srURL)?[MLModel modelWithContentsOfURL:srURL error:nil]:nil; CGRect initialMask=self.mask; BOOL trackingEnabled=self.tracking.isOn; OverlayTracker *tracker=[OverlayTracker new]; NSLock *frameLock=[NSLock new]; AVURLAsset *asset=[AVURLAsset URLAssetWithURL:self.url options:nil]; CIContext *ctx=[CIContext contextWithOptions:nil]; NSLock *lock=[NSLock new]; __block BOOL failed=NO; TemporalFilter *temporal=[TemporalFilter new];
+ AVVideoComposition *comp=[AVVideoComposition videoCompositionWithAsset:asset applyingCIFiltersWithHandler:^(AVAsynchronousCIImageFilteringRequest *req){ @autoreleasepool { [frameLock lock]; @try { CIImage *src=req.sourceImage; CGRect mask=initialMask; if(trackingEnabled && ![tracker regionForImage:src time:req.compositionTime initial:initialMask context:ctx result:&mask]){ [lock lock]; failed=YES; [lock unlock]; [req finishWithError:[NSError errorWithDomain:@"VideoErase" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Rastreamento perdido ou quadros fora de ordem. Tente um trecho menor ou modo fixo."}]]; return; } CGRect ex=src.extent; CGRect region=CGRectMake(ex.origin.x+mask.origin.x*ex.size.width,ex.origin.y+mask.origin.y*ex.size.height,mask.size.width*ex.size.width,mask.size.height*ex.size.height); CIImage *local=[src imageByApplyingTransform:CGAffineTransformMakeTranslation(-ex.origin.x,-ex.origin.y)]; CIImage *scaled=[local imageByApplyingTransform:CGAffineTransformMakeScale(800/ex.size.width,800/ex.size.height)]; CGRect mr=CGRectMake(mask.origin.x*800,mask.origin.y*800,mask.size.width*800,mask.size.height*800); CIImage *black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0]] imageByCroppingToRect:CGRectMake(0,0,800,800)]; CIImage *white=[[CIImage imageWithColor:[CIColor colorWithRed:1 green:1 blue:1]] imageByCroppingToRect:mr]; CIImage *m=[white imageByCompositingOverImage:black]; CVPixelBufferRef a=NULL,b=NULL; NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}}; CVPixelBufferCreate(NULL,800,800,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&a); CVPixelBufferCreate(NULL,800,800,kCVPixelFormatType_OneComponent8,(__bridge CFDictionaryRef)attrs,&b); if(!a||!b){if(a)CVPixelBufferRelease(a);if(b)CVPixelBufferRelease(b);[lock lock];failed=YES;[lock unlock];[req finishWithError:[NSError errorWithDomain:@"VideoErase" code:1 userInfo:nil]];return;} [ctx render:scaled toCVPixelBuffer:a]; [ctx render:m toCVPixelBuffer:b bounds:CGRectMake(0,0,800,800) colorSpace:NULL]; NSError *e=nil; MLDictionaryFeatureProvider *input=[[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"image":[MLFeatureValue featureValueWithPixelBuffer:a],@"mask":[MLFeatureValue featureValueWithPixelBuffer:b]} error:&e]; [lock lock]; id<MLFeatureProvider> output=input?[model predictionFromFeatures:input error:&e]:nil; [lock unlock]; CVPixelBufferRef result=[[output featureValueForName:@"output"] imageBufferValue]; if(result){CIImage *out=[CIImage imageWithCVPixelBuffer:result]; if(srModel){ CGRect contextRect=CGRectIntersection(CGRectInset(mr,-MAX(32,mr.size.width*.2),-MAX(32,mr.size.height*.2)),out.extent); CIImage *enhanced=neuralSR([out imageByCroppingToRect:contextRect],srModel,ctx); out=[enhanced imageByCompositingOverImage:out]; } out=[out imageByApplyingTransform:CGAffineTransformMakeScale(ex.size.width/out.extent.size.width,ex.size.height/out.extent.size.height)]; out=[out imageByApplyingTransform:CGAffineTransformMakeTranslation(ex.origin.x,ex.origin.y)]; [lock lock]; CIImage *patch=[temporal apply:[out imageByCroppingToRect:region] source:src region:region time:req.compositionTime context:ctx]; [lock unlock]; [req finishWithImage:[patch imageByCompositingOverImage:src] context:ctx];}else{[lock lock];failed=YES;[lock unlock];[req finishWithError:e?:[NSError errorWithDomain:@"VideoErase" code:2 userInfo:nil]];} CVPixelBufferRelease(a);CVPixelBufferRelease(b); } @finally { [frameLock unlock]; } }}];
+ AVAssetExportSession *session=[[AVAssetExportSession alloc] initWithAsset:asset presetName:AVAssetExportPresetHighestQuality]; if(!session){self.status.text=@"Vídeo incompatível.";self.run.enabled=YES;return;} session.videoComposition=comp; session.outputFileType=AVFileTypeMPEG4; session.outputURL=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"mp4"]]]; self.exporting=YES; self.importButton.enabled=NO; self.scan.enabled=NO; self.status.text=@"Processando vídeo com fluxo óptico…"; [session exportAsynchronouslyWithCompletionHandler:^{dispatch_async(dispatch_get_main_queue(),^{self.exporting=NO; self.importButton.enabled=YES; self.scan.enabled=YES; self.run.enabled=YES;if(session.status!=AVAssetExportSessionStatusCompleted||failed){self.status.text=session.error.localizedDescription?:@"Falha no modelo.";return;} UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[session.outputURL] applicationActivities:nil]; self.status.text=@"Exportação concluída."; [self presentViewController:share animated:YES completion:nil];});}]; }
+@end
+@interface App : UIResponder <UIApplicationDelegate>
+@property(nonatomic,strong) UIWindow *window;
+@end
+@implementation App
+- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];self.window.rootViewController=[Editor new];[self.window makeKeyAndVisible];return YES;}
+@end
+int main(int argc,char **argv){@autoreleasepool{return UIApplicationMain(argc,argv,nil,NSStringFromClass(App.class));}}
