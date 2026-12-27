@@ -6,9 +6,10 @@ mkdir -p "$app"
 cp -R Resources/. "$app/"
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$sdk" \
-  -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations main.m \
+  -DVE_FFMPEG -I"$PWD/ffmpeg-ios/include" -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations main.m \
   -framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreImage \
   -framework CoreML -framework Vision -framework Photos -framework PhotosUI -framework UniformTypeIdentifiers -framework CoreVideo -framework CoreGraphics \
+  "$PWD/ffmpeg-ios/lib/libavformat.a" "$PWD/ffmpeg-ios/lib/libavcodec.a" "$PWD/ffmpeg-ios/lib/libswscale.a" "$PWD/ffmpeg-ios/lib/libavutil.a" -lz -lbz2 -liconv -framework VideoToolbox -framework AudioToolbox -framework Security \
   -o "$app/VideoEraseAI"
 /usr/bin/codesign --force --sign - --timestamp=none "$app/VideoEraseAI"
 /usr/bin/codesign --verify "$app/VideoEraseAI"

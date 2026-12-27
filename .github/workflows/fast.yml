@@ -10,7 +10,7 @@ jobs:
       matrix:
         mac: [macos-15-intel, macos-15, macos-26]
     runs-on: ${{ matrix.mac }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Download and compile both models
@@ -20,6 +20,8 @@ jobs:
           mkdir -p Resources/licenses
           curl -fsSL --retry 3 https://raw.githubusercontent.com/advimman/lama/main/LICENSE -o Resources/licenses/LaMa-LICENSE
           curl -fsSL --retry 3 https://raw.githubusercontent.com/xinntao/Real-ESRGAN/master/LICENSE -o Resources/licenses/Real-ESRGAN-LICENSE
+      - name: Build FFmpeg for iOS
+        run: bash scripts/build-ffmpeg.sh
       - name: Build arm64 app and package
         run: bash scripts/build-direct.sh
       - uses: actions/upload-artifact@v4

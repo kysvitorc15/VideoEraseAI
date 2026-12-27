@@ -210,6 +210,36 @@ static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
   } CGImageRelease(crop);
  } return boxes;
 }
+#ifdef VE_FFMPEG
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+static UIImage *veDecode(NSURL *url, NSString **diagnostic) {
+ AVFormatContext *fmt=NULL; AVCodecContext *dec=NULL; AVPacket *pkt=NULL; AVFrame *frame=NULL; struct SwsContext *scale=NULL; UIImage *result=nil; int rc=0,stream=-1;
+ if((rc=avformat_open_input(&fmt,url.fileSystemRepresentation,NULL,NULL))<0)goto done;
+ if((rc=avformat_find_stream_info(fmt,NULL))<0)goto done;
+ stream=av_find_best_stream(fmt,AVMEDIA_TYPE_VIDEO,-1,-1,NULL,0);if(stream<0){rc=stream;goto done;}
+ const AVCodec *codec=avcodec_find_decoder(fmt->streams[stream]->codecpar->codec_id);if(!codec){rc=AVERROR_DECODER_NOT_FOUND;goto done;}
+ dec=avcodec_alloc_context3(codec);if(!dec){rc=AVERROR(ENOMEM);goto done;}
+ if((rc=avcodec_parameters_to_context(dec,fmt->streams[stream]->codecpar))<0)goto done;
+ dec->thread_count=2;if((rc=avcodec_open2(dec,codec,NULL))<0)goto done;
+ pkt=av_packet_alloc();frame=av_frame_alloc();if(!pkt||!frame){rc=AVERROR(ENOMEM);goto done;}
+ for(int i=0;i<1000&&!result;i++){
+ int read=av_read_frame(fmt,pkt);if(read<0){avcodec_send_packet(dec,NULL);}else if(pkt->stream_index==stream){avcodec_send_packet(dec,pkt);}av_packet_unref(pkt);
+ while(avcodec_receive_frame(dec,frame)==0){
+ int w=frame->width,h=frame->height;if(w<=0||h<=0)continue;double ratio=MIN(1.0,640.0/MAX(w,h));int dw=MAX(1,(int)(w*ratio)),dh=MAX(1,(int)(h*ratio));
+ scale=sws_getCachedContext(scale,w,h,frame->format,dw,dh,AV_PIX_FMT_RGBA,SWS_BILINEAR,NULL,NULL,NULL);if(!scale)break;
+ NSMutableData *pixels=[NSMutableData dataWithLength:(NSUInteger)dw*dh*4];uint8_t *planes[4]={pixels.mutableBytes,NULL,NULL,NULL};int strides[4]={dw*4,0,0,0};
+ if(sws_scale(scale,(const uint8_t * const *)frame->data,frame->linesize,0,h,planes,strides)<=0)break;
+ CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();CGImageRef image=CGImageCreate(dw,dh,8,32,dw*4,cs,kCGImageAlphaLast|kCGBitmapByteOrderDefault,provider,NULL,false,kCGRenderingIntentDefault);
+ if(image){result=[UIImage imageWithCGImage:image];CGImageRelease(image);}CGColorSpaceRelease(cs);CGDataProviderRelease(provider);break;
+ }if(read<0)break;
+ }
+ done: if(!result&&diagnostic){char msg[256]={0};av_strerror(rc<0?rc:AVERROR_INVALIDDATA,msg,sizeof(msg));*diagnostic=[NSString stringWithUTF8String:msg];}
+ sws_freeContext(scale);av_frame_free(&frame);av_packet_free(&pkt);avcodec_free_context(&dec);avformat_close_input(&fmt);return result;
+}
+#endif
+
 @interface Editor : UIViewController <PHPickerViewControllerDelegate,UIDocumentPickerDelegate>
 @property(nonatomic,strong) NSURL *url;
 @property(nonatomic,strong) UIImageView *preview;
@@ -275,6 +305,9 @@ static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
  if(reader){AVAssetReaderTrackOutput *out=[[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:@{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)}];
  if([reader canAddOutput:out]){[reader addOutput:out];if([reader startReading]){CMSampleBufferRef sample=[out copyNextSampleBuffer];if(sample){CVImageBufferRef buf=CMSampleBufferGetImageBuffer(sample);if(buf){CIImage *ci=[[CIImage imageWithCVPixelBuffer:buf] imageByApplyingTransform:track.preferredTransform];CGRect ex=ci.extent;CGFloat scale=MIN(1.0,640.0/MAX(ex.size.width,ex.size.height));ci=[[ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ex.origin.x,-ex.origin.y)] imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];CGImageRef frame=[[CIContext contextWithOptions:nil] createCGImage:ci fromRect:ci.extent];if(frame){preview=[UIImage imageWithCGImage:frame];CGImageRelease(frame);}}CFRelease(sample);}[reader cancelReading];}else err=reader.error;}}
  }
+ #ifdef VE_FFMPEG
+ if(!preview){NSString *why=nil;preview=veDecode(dst,&why);if(!preview){[self logImport:why?:@"FFmpeg sem quadro"];err=[NSError errorWithDomain:@"FFmpeg" code:6 userInfo:@{NSLocalizedDescriptionKey:why?:@"Sem quadro"}];}else [self logImport:@"Prévia FFmpeg pronta"];}
+ #endif
  if(!preview){[self importError:[NSError errorWithDomain:@"VideoErase.Preview" code:5 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Não foi possível decodificar a prévia: %@",err?:@"sem quadro"]}]];return;}
  [self logImport:@"Prévia pronta"];dispatch_async(dispatch_get_main_queue(),^{self.url=dst;self.detected=nil;self.preview.image=preview;self.box.frame=CGRectZero;self.mask=CGRectZero;self.run.enabled=NO;self.importButton.enabled=YES;self.status.text=@"Arraste sobre o texto ou logo.";});
  }@catch(NSException *ex){[self importError:[NSError errorWithDomain:@"VideoErase.Preview" code:2 userInfo:@{NSLocalizedDescriptionKey:ex.reason?:@"Erro na prévia"}]];}
