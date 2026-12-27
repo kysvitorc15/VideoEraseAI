@@ -238,8 +238,9 @@ static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
  self.run=[UIButton buttonWithType:UIButtonTypeSystem]; [self.run setTitle:@"Reconstruir e exportar" forState:0]; [self.run addTarget:self action:@selector(process) forControlEvents:UIControlEventTouchUpInside]; self.run.enabled=NO; [s addArrangedSubview:self.run]; self.status=[UILabel new]; self.status.numberOfLines=0; self.status.text=@"Importe um vídeo e marque a área fixa a remover."; [s addArrangedSubview:self.status]; }
 - (void)pick {
  UIAlertController *m=[UIAlertController alertControllerWithTitle:@"Importar vídeo" message:nil preferredStyle:UIAlertControllerStyleAlert];
- [m addAction:[UIAlertAction actionWithTitle:@"Galeria" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ PHPickerConfiguration *c=[PHPickerConfiguration new]; c.filter=[PHPickerFilter videosFilter]; c.selectionLimit=1; c.preferredAssetRepresentationMode=PHPickerConfigurationAssetRepresentationModeCurrent; PHPickerViewController *p=[[PHPickerViewController alloc] initWithConfiguration:c]; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }]];
- [m addAction:[UIAlertAction actionWithTitle:@"Arquivos" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ UIDocumentPickerViewController *p=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeMovie] asCopy:YES]; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }]];
+ [m addAction:[UIAlertAction actionWithTitle:@"Galeria" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ PHPickerConfiguration *c=[[PHPickerConfiguration alloc] initWithPhotoLibrary:PHPhotoLibrary.sharedPhotoLibrary]; c.filter=[PHPickerFilter videosFilter]; c.selectionLimit=1; c.preferredAssetRepresentationMode=PHPickerConfigurationAssetRepresentationModeCurrent; PHPickerViewController *p=[[PHPickerViewController alloc] initWithConfiguration:c]; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }]];
+ [m addAction:[UIAlertAction actionWithTitle:@"Arquivos" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ UIDocumentPickerViewController *p=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeMovie] asCopy:NO]; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }]];
+ [m addAction:[UIAlertAction actionWithTitle:@"Importar por caminho (Filza)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){dispatch_async(dispatch_get_main_queue(),^{[self importPath];});}]];
  [m addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:m animated:YES completion:nil];
 }
 - (void)logImport:(NSString *)message {
@@ -266,8 +267,28 @@ static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
  } @catch(NSException *ex){[self logImport:ex.reason];[self importError:[NSError errorWithDomain:@"VideoErase" code:1 userInfo:@{NSLocalizedDescriptionKey:ex.reason?:@"Erro na cópia"}]];}
 }
 - (void)picker:(PHPickerViewController *)p didFinishPicking:(NSArray<PHPickerResult *> *)results {
- [self logImport:@"Galeria: seleção recebida"]; NSItemProvider *provider=results.firstObject.itemProvider;
- [p dismissViewControllerAnimated:YES completion:^{if(!provider)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando vídeo…";NSString *type=@"public.movie";if(![provider hasItemConformingToTypeIdentifier:type]){[self importError:nil];return;}[provider loadFileRepresentationForTypeIdentifier:type completionHandler:^(NSURL *url,NSError *error){[self logImport:@"Galeria: retorno do provedor"];if(error||!url){[self importError:error];return;}[self copyVideo:url];}];}];
+ NSString *identifier=results.firstObject.assetIdentifier;
+ [p dismissViewControllerAnimated:YES completion:^{
+ if(!results.count)return;
+ if(!identifier){self.status.text=@"Selecione um vídeo local ou use Importar por caminho (Filza).";return;}
+ self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Lendo vídeo da fototeca…";
+ [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite handler:^(PHAuthorizationStatus status){
+ if(status!=PHAuthorizationStatusAuthorized && status!=PHAuthorizationStatusLimited){[self importError:[NSError errorWithDomain:@"VideoErase" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Autorize o acesso à fototeca ou use Filza."}]];return;}
+ PHAsset *asset=[PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil].firstObject;
+ if(!asset){[self importError:nil];return;}
+ PHVideoRequestOptions *opts=[PHVideoRequestOptions new];opts.networkAccessAllowed=YES;opts.version=PHVideoRequestOptionsVersionOriginal;
+ [[PHImageManager defaultManager] requestAVAssetForVideo:asset options:opts resultHandler:^(AVAsset *video,AVAudioMix *mix,NSDictionary *info){
+ if([video isKindOfClass:AVURLAsset.class]){[self copyVideo:((AVURLAsset *)video).URL];}else{[self importError:[NSError errorWithDomain:@"VideoErase" code:4 userInfo:@{NSLocalizedDescriptionKey:@"Vídeo sem arquivo direto. Use Filza."}]];}
+ }];
+ }];
+ }];
+}
+- (void)importPath {
+ UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Importar por caminho (Filza)" message:@"Cole o caminho completo de um vídeo local." preferredStyle:UIAlertControllerStyleAlert];
+ [a addTextFieldWithConfigurationHandler:^(UITextField *t){t.placeholder=@"/var/mobile/Media/…/video.mp4";t.autocorrectionType=UITextAutocorrectionTypeNo;t.autocapitalizationType=UITextAutocapitalizationTypeNone;}];
+ [a addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+ [a addAction:[UIAlertAction actionWithTitle:@"Importar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){NSString *path=[a.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];if(![path hasPrefix:@"/"]){[self importError:nil];return;}self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando arquivo local…";dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[self copyVideo:[NSURL fileURLWithPath:path]];});}]];
+ [self presentViewController:a animated:YES completion:nil];
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)p didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
  [self logImport:@"Arquivos: seleção recebida"];if(!urls.count)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando arquivo…";[self copyVideo:urls.firstObject];

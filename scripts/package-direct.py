@@ -3,7 +3,7 @@ import io, os, pathlib, shutil, tarfile, time
 root=pathlib.Path("staging")
 app=root/"var/jb/Applications/VideoEraseAI.app"
 ctl=pathlib.Path("pkg-control")
-out=pathlib.Path("packages/com.videoerase.local_0.9.2_iphoneos-arm64.deb")
+out=pathlib.Path("packages/com.videoerase.local_0.9.3_iphoneos-arm64.deb")
 assert (app/"VideoEraseAI").stat().st_size>10000
 for name in ("Inpaint","SuperResolution"):
     p=app/(name+".mlmodelc")
