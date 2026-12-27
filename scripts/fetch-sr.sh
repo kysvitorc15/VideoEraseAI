@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SR_MODEL_URL="${SR_MODEL_URL:-https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/main/realesrgan/RealESRGAN_x4.mlpackage.zip}"
-SR_MODEL_SHA256="${SR_MODEL_SHA256:-fbb7dffb4e943d7d40c72f60bb712bb8d13aab1c9e4153206b3cfdb87a4ca8c8}"
+SR_MODEL_URL="${SR_MODEL_URL:-https://huggingface.co/massimoYao/supershot-realesrgan-coreml/resolve/main/RealESRGAN_x4.mlpackage.zip}"
+SR_MODEL_SHA256="${SR_MODEL_SHA256:-5fd9d7ea7e6187ffb53a1125d5b20f3e76503e89f994aebf189d965977afdda5}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl --fail --location --retry 3 "$SR_MODEL_URL" -o "$tmp/model.zip"
