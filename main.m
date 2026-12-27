@@ -3,6 +3,8 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreML/CoreML.h>
 #import <Photos/Photos.h>
+#import <PhotosUI/PhotosUI.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Vision/Vision.h>
 #import <math.h>
 #import <stdlib.h>
@@ -208,7 +210,7 @@ static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
   } CGImageRelease(crop);
  } return boxes;
 }
-@interface Editor : UIViewController <UIImagePickerControllerDelegate,UINavigationControllerDelegate>
+@interface Editor : UIViewController <PHPickerViewControllerDelegate,UIDocumentPickerDelegate>
 @property(nonatomic,strong) NSURL *url;
 @property(nonatomic,strong) UIImageView *preview;
 @property(nonatomic,strong) UIView *box;
@@ -234,9 +236,23 @@ static NSArray<NSValue *> *detectOverlays(CGImageRef frame) {
  UILabel *srLabel=[UILabel new]; srLabel.text=@"Nitidez extra (IA, mais lento)"; srLabel.font=[UIFont systemFontOfSize:14]; self.enhancement=[UISwitch new]; UIStackView *srRow=[[UIStackView alloc] initWithArrangedSubviews:@[srLabel,self.enhancement]]; srRow.axis=UILayoutConstraintAxisHorizontal; srRow.alignment=UIStackViewAlignmentCenter; [s addArrangedSubview:srRow];
  self.scan=[UIButton buttonWithType:UIButtonTypeSystem]; [self.scan setTitle:@"Detectar textos e possíveis logos" forState:0]; [self.scan addTarget:self action:@selector(scanText) forControlEvents:UIControlEventTouchUpInside]; [s addArrangedSubview:self.scan];
  self.run=[UIButton buttonWithType:UIButtonTypeSystem]; [self.run setTitle:@"Reconstruir e exportar" forState:0]; [self.run addTarget:self action:@selector(process) forControlEvents:UIControlEventTouchUpInside]; self.run.enabled=NO; [s addArrangedSubview:self.run]; self.status=[UILabel new]; self.status.numberOfLines=0; self.status.text=@"Importe um vídeo e marque a área fixa a remover."; [s addArrangedSubview:self.status]; }
-- (void)pick { UIImagePickerController *p=[UIImagePickerController new]; p.sourceType=UIImagePickerControllerSourceTypePhotoLibrary; p.mediaTypes=@[@"public.movie"]; p.videoExportPreset=AVAssetExportPresetPassthrough; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }
-- (void)imagePickerControllerDidCancel:(UIImagePickerController *)p { [p dismissViewControllerAnimated:YES completion:nil]; }
-- (void)imagePickerController:(UIImagePickerController *)p didFinishPickingMediaWithInfo:(NSDictionary *)info { NSURL *src=info[UIImagePickerControllerMediaURL]; NSURL *dst=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:src.pathExtension]]]; NSError *e=nil; if(!src || ![[NSFileManager defaultManager] copyItemAtURL:src toURL:dst error:&e]) { self.status.text=@"Falha ao importar."; [p dismissViewControllerAnimated:YES completion:nil]; return; } self.detected=nil; self.url=dst; AVAssetImageGenerator *gen=[[AVAssetImageGenerator alloc] initWithAsset:[AVURLAsset URLAssetWithURL:dst options:nil]]; gen.appliesPreferredTrackTransform=YES; CGImageRef im=[gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:&e]; self.preview.image=im?[UIImage imageWithCGImage:im]:nil; if(im) CGImageRelease(im); self.box.frame=CGRectZero; self.mask=CGRectZero; self.run.enabled=NO; self.status.text=@"Arraste sobre o texto ou logo."; [p dismissViewControllerAnimated:YES completion:nil]; }
+- (void)pick {
+ UIAlertController *m=[UIAlertController alertControllerWithTitle:@"Importar vídeo" message:nil preferredStyle:UIAlertControllerStyleAlert];
+ [m addAction:[UIAlertAction actionWithTitle:@"Galeria" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ PHPickerConfiguration *c=[PHPickerConfiguration new]; c.filter=[PHPickerFilter videosFilter]; c.selectionLimit=1; c.preferredAssetRepresentationMode=PHPickerConfigurationAssetRepresentationModeCurrent; PHPickerViewController *p=[[PHPickerViewController alloc] initWithConfiguration:c]; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }]];
+ [m addAction:[UIAlertAction actionWithTitle:@"Arquivos" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ UIDocumentPickerViewController *p=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeMovie] asCopy:YES]; p.delegate=self; [self presentViewController:p animated:YES completion:nil]; }]];
+ [m addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:m animated:YES completion:nil];
+}
+- (void)importError:(NSError *)e { dispatch_async(dispatch_get_main_queue(),^{self.importButton.enabled=YES; self.status.text=[NSString stringWithFormat:@"Falha ao importar: %@",e.localizedDescription?:@"arquivo indisponível"];}); }
+- (void)copyVideo:(NSURL *)src {
+ if(!src){[self importError:nil];return;} BOOL scoped=[src startAccessingSecurityScopedResource]; NSError *e=nil;
+ NSString *ext=src.pathExtension.length?src.pathExtension:@"mov"; NSURL *dst=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:ext]]];
+ BOOL ok=[[NSFileManager defaultManager] createDirectoryAtPath:NSTemporaryDirectory() withIntermediateDirectories:YES attributes:nil error:&e] && [[NSFileManager defaultManager] copyItemAtURL:src toURL:dst error:&e]; if(scoped)[src stopAccessingSecurityScopedResource]; if(!ok){[self importError:e];return;}
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{NSError *err=nil; AVAssetImageGenerator *g=[[AVAssetImageGenerator alloc] initWithAsset:[AVURLAsset URLAssetWithURL:dst options:nil]]; g.appliesPreferredTrackTransform=YES; CGImageRef im=[g copyCGImageAtTime:kCMTimeZero actualTime:NULL error:&err]; UIImage *preview=im?[UIImage imageWithCGImage:im]:nil; if(im)CGImageRelease(im); if(!preview){[[NSFileManager defaultManager] removeItemAtURL:dst error:nil];[self importError:err];return;} dispatch_async(dispatch_get_main_queue(),^{if(self.url)[[NSFileManager defaultManager] removeItemAtURL:self.url error:nil];self.url=dst;self.detected=nil;self.preview.image=preview;self.box.frame=CGRectZero;self.mask=CGRectZero;self.run.enabled=NO;self.importButton.enabled=YES;self.status.text=@"Arraste sobre o texto ou logo.";});});
+}
+- (void)picker:(PHPickerViewController *)p didFinishPicking:(NSArray<PHPickerResult *> *)results {
+ [p dismissViewControllerAnimated:YES completion:nil]; NSItemProvider *provider=results.firstObject.itemProvider;if(!provider)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando vídeo…";NSString *type=nil;for(NSString *i in provider.registeredTypeIdentifiers){if([[UTType typeWithIdentifier:i] conformsToType:UTTypeMovie]){type=i;break;}}if(!type){[self importError:nil];return;}[provider loadFileRepresentationForTypeIdentifier:type completionHandler:^(NSURL *url,NSError *error){if(error||!url){[self importError:error];return;}[self copyVideo:url];}];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)p didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {if(!urls.count)return;self.importButton.enabled=NO;self.run.enabled=NO;self.status.text=@"Importando arquivo…";dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[self copyVideo:urls.firstObject];});}
 - (void)scanText {
  if(!self.preview.image.CGImage)return; self.scan.enabled=NO; self.run.enabled=NO; self.status.text=@"Detectando textos e contornos…";
  UIImage *image=self.preview.image; dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ NSArray *found=detectOverlays(image.CGImage); dispatch_async(dispatch_get_main_queue(),^{ self.scan.enabled=YES; if(self.preview.image!=image)return; self.detected=found; self.mask=CGRectZero; self.box.frame=CGRectZero; self.run.enabled=NO;
