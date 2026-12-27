@@ -1,0 +1,29 @@
+name: Direct Xcode rootless build
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        mac: [macos-15-intel, macos-15, macos-26]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and compile both models
+        run: |
+          bash scripts/fetch-model.sh
+          bash scripts/fetch-sr.sh
+          mkdir -p Resources/licenses
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/advimman/lama/main/LICENSE -o Resources/licenses/LaMa-LICENSE
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/xinntao/Real-ESRGAN/master/LICENSE -o Resources/licenses/Real-ESRGAN-LICENSE
+      - name: Build arm64 app and package
+        run: bash scripts/build-direct.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoEraseAI-direct-${{ matrix.mac }}
+          path: packages/*.deb
+          if-no-files-found: error
