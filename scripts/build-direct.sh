@@ -7,7 +7,7 @@ cp -R Resources/. "$app/"
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -isysroot "$sdk" \
   -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations main.m \
-  -framework UIKit -framework Foundation -framework AVFoundation -framework CoreImage \
+  -framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreImage \
   -framework CoreML -framework Vision -framework Photos -framework CoreVideo -framework CoreGraphics \
   -o "$app/VideoEraseAI"
 /usr/bin/codesign --force --sign - --timestamp=none "$app/VideoEraseAI"
